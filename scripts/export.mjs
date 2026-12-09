@@ -13,7 +13,7 @@ const q = v => (v == null ? "" : /[",\n]/.test(String(v)) ? `"${String(v).replac
 const out = [head.join(",")];
 for (const a of D.rows) {
   const t = a[0], s = a.slice(10), team = D.teams[a[2]], hb = D.hb[a[5]] || ["", ""];
-  out.push([a[3] + 1982, team, D.fr[team] || "", a[5], D.names[a[1]], t ? "P" : "B", D.pos[a[4]], a[9] ? 1 : 0, hb[0], hb[1], (a[6] / 100).toFixed(2),
+  out.push([a[3] + 1982, team, D.fr[team] || "", a[5], D.names[a[1]], t ? "P" : "B", D.pos[a[4]], a[9] || 0, hb[0], hb[1], (a[6] / 100).toFixed(2),
     ...BAT.map((_, i) => (t ? "" : s[i] ?? "")), ...PIT.map((_, i) => (t ? s[i] ?? "" : ""))].map(q).join(","));
 }
 mkdirSync(join(root, "data/exports"), { recursive: true });
