@@ -2,6 +2,9 @@
 
     python3 scripts/add_season.py 2026 BATTING.csv PITCHING.csv [--standings data/sources/2026/standings.json]
 
+    (add --bref data/sources/2026/bref_2026.json --bref-prev data/sources/2026/bref_2025.json to take
+     GS, IBB and fielding from Baseball-Reference; see "Baseball-Reference" below)
+
 The CSVs are the yearly tables (Id, Player, Born, Position, BatThrow, Career, Season, Team, …) for
 every season up to the new one. They carry the classic counting stats but not WAR, games started
 or intentional walks, which the game needs, so those are estimated from models fitted on the
@@ -21,6 +24,12 @@ returning batter carries over from his last season (positions, familiarity, erro
 batter gets his listed position only, at league-average error rate. Left/right splits (sp) are not
 available for the new season and stay neutral. League constants come from the CSV totals, scaled
 by how the same formulas compare with data/lg.json over the two previous seasons.
+
+Baseball-Reference (--bref, scripts/bref.py output): each CSV line is matched to a B-Ref player by
+birth date and PA/outs (summed over his clubs). A matched line takes the actual GS and IBB, and a
+matched batter's fielding is rebuilt from his B-Ref position games, putouts, assists and errors
+(see fielding()); unmatched lines keep the estimates above. lg IBB/PA and outs per start/relief
+appearance come from the B-Ref totals, scaled by last season's B-Ref totals vs data/lg.json.
 """
 import csv
 import json
@@ -96,8 +105,114 @@ BK = ("PA", "AB", "H", "2B", "3B", "HR", "RBI", "BB", "HBP", "SO", "SB", "CS", "
 PK = ("ER", "R", "H", "HR", "BB", "HBP", "SO", "G", "W", "L", "SV", "HLD", "CG", "TBF")
 
 
-def main(Y, bat_csv, pit_csv, standings=None):
+# ── Baseball-Reference season (scripts/bref.py output): actual GS, IBB and fielding ──
+OF = ("LF", "CF", "RF")
+K_REL, A_ERR = 150, -6.82          # fitted on 2025 (B-Ref fielding vs data/rows.json); see data/README.md
+
+
+class load_bref:
+    def __init__(self, path):
+        D = json.loads(Path(path).read_text(encoding="utf-8"))
+        self.lines = {0: defaultdict(list), 1: defaultdict(list)}      # (t, dob) → per-player aggregate
+        agg = {}
+        for team, T in D.items():
+            for t, key in ((0, "bat"), (1, "pit")):
+                for l in T[key]:
+                    a = agg.setdefault((t, l["pid"]), {"dob": l["dob"], "size": 0, "H": 0, "G": 0, "IBB": 0, "GS": 0,
+                                                       "o": 0, "field": defaultdict(Counter)})
+                    a["size"] += num(l, "PA") if t == 0 else outs_ip(l["IP"])
+                    for k in ("H", "G", "IBB", "GS"):
+                        a[k] += num(l, k)
+                    if t == 1:
+                        a["o"] += outs_ip(l["IP"])
+            for pid, f in T["field"].items():
+                if (0, pid) in agg:
+                    for p, v in f.items():
+                        if p in POS8:
+                            for k in ("G", "PO", "A", "E_def"):
+                                agg[(0, pid)]["field"][p][k] += num(v, k)
+        for (t, pid), a in agg.items():
+            self.lines[t][a["dob"]].append(a)
+        self.agg = agg
+        E, C = Counter(), Counter()
+        for (t, pid), a in agg.items():
+            for p, v in a["field"].items():
+                g = "OF" if p in OF else p
+                E[g] += v["E_def"]; C[g] += v["PO"] + v["A"] + v["E_def"]
+        self.lr = {g: E[g] / C[g] for g in C if C[g]}
+
+    def line(self, t, c, size):
+        """The B-Ref player for a CSV line: same birth date and PA/outs, else (B-Ref birth dates are
+        sometimes off) the only player with the same PA/outs and hits. None when B-Ref has no match."""
+        cand = [a for a in self.lines[t].get(born(c), []) if a["size"] == size]
+        if not cand:
+            cand = [a for (u, _), a in self.agg.items() if u == t and a["size"] == size and a["H"] == num(c, "H")]
+        return cand[0] if len(cand) == 1 else None
+
+    def lgraw(self):
+        """lg[16] IBB/PA, lg[18] outs per start, lg[19] outs per relief appearance (before scaling)."""
+        pa = sum(a["size"] for (t, _), a in self.agg.items() if t == 0)
+        ibb = sum(a["IBB"] for (t, _), a in self.agg.items() if t == 0)
+        so = ro = starts = apps = 0
+        for (t, _), a in self.agg.items():
+            if t == 1 and a["G"]:
+                s = a["o"] * a["GS"] / a["G"]
+                so += s; ro += a["o"] - s; starts += a["GS"]; apps += a["G"] - a["GS"]
+        return {16: ibb / pa, 18: so / starts, 19: ro / apps}
+
+
+def outs_ip(ip):
+    w, _, f = str(ip or "0").partition(".")
+    return int(w or 0) * 3 + int(f or 0)
+
+
+def fielding(br, fld, lr):
+    """posIdx name, posMask and field data from a batter's B-Ref fielding lines.
+    Positions: 10+ games or 20%+ of his fielding games. Main: most games (DH if he fielded in under
+    half his games). Familiarity 100 at the main spot, else games/60. Error rate vs league, regressed
+    with 150 chances (outfield pooled); the stored extra error rate away from the main spot follows
+    the 2025 fit."""
+    F = br["field"]
+    fg = sum(v["G"] for v in F.values())
+    if not fg:
+        return "DH", 0, [8]
+    main = max(F, key=lambda p: (F[p]["G"], -POS8.index(p)))
+    mask = 0
+    for p, v in F.items():
+        if v["G"] >= 10 or v["G"] >= 0.2 * fg or p == main:
+            mask |= 1 << POS8.index(p)
+    grp = defaultdict(lambda: [0, 0])
+    for p, v in F.items():
+        g = "OF" if p in OF else p
+        grp[g][0] += v["E_def"]; grp[g][1] += v["PO"] + v["A"] + v["E_def"]
+
+    def rel(p):
+        g = "OF" if p in OF else p
+        e, ch = grp[g]
+        return ((e + K_REL * lr[g]) / (ch + K_REL)) / lr[g]
+    j = POS8.index(main)
+    rm = rel(main)
+    base = (rm - 1) * fld[main][0] * fld[main][1] * 144
+    d = [j]
+    for k in range(8):
+        if not (mask >> k) & 1:
+            continue
+        p = POS8[k]
+        r = rel(p)
+        if p == main:
+            d += [100, 0, round(r * 100)]
+        else:
+            fam = min(100, round(F[p]["G"] / 60 * 100))
+            err = round(A_ERR * ((r - 1) * fld[p][0] * fld[p][1] * 144 - base))
+            d += [fam, err, round(r * 100)]
+    lp = "DH" if fg < 0.5 * br["G"] else main
+    return lp, mask, d
+
+
+def main(Y, bat_csv, pit_csv, standings=None, bref=None, bref_prev=None):
     B, P = read_csv(bat_csv), read_csv(pit_csv)
+    BR = load_bref(bref) if bref else None
+    fld = jsonio.load("field")
     rows, names, teams, pos, hb, lg = (jsonio.load(k) for k in ("rows", "names", "teams", "pos", "hb", "lg"))
     if any(r[3] + 1982 == Y for r in rows):
         sys.exit(f"{Y} is already in data/rows.json")
@@ -278,6 +393,18 @@ def main(Y, bat_csv, pit_csv, standings=None):
             if str(i) not in hb:
                 new_hb[str(i)] = [code(c), born(c)]
             f = foreign(c, i)
+            br = BR and BR.line(t, c, size)
+            if t == 0 and br and br["field"]:
+                pm, e, d = fielding(br, fld, BR.lr)
+                feats = bfe(c, Y, pm)
+                res, sz = prior_resid(i, 0, bfe, wb)
+                war = dot(feats, wb) + (0.5 * res * min(1, num(c, "PA") / sz) if sz else 0)
+                BB = num(c, "BB")
+                s = [num(c, "PA"), num(c, "AB"), num(c, "H"), num(c, "2B"), num(c, "3B"), num(c, "HR"), num(c, "RBI"),
+                     BB, num(c, "HBP"), num(c, "SO"), num(c, "SB"), num(c, "GDP"), br["IBB"], num(c, "SF")]
+                new_rows.append([0, name_idx[c["Player"]], team_i[c["Team"]], Y - 1982, pos.index(pm), i,
+                                 round(war * 100), e, d, f] + s)
+                continue
             if t == 0:
                 lp = c["Position"] if c["Position"] in POSADJ else gen.get(c["Position"], "DH")
                 prev = last.get((i, 0))
@@ -304,18 +431,18 @@ def main(Y, bat_csv, pit_csv, standings=None):
                 war = dot(feats, wb) + (0.5 * res * min(1, num(c, "PA") / sz) if sz else 0)
                 BB = num(c, "BB")
                 s = [num(c, "PA"), num(c, "AB"), num(c, "H"), num(c, "2B"), num(c, "3B"), num(c, "HR"), num(c, "RBI"),
-                     BB, num(c, "HBP"), num(c, "SO"), num(c, "SB"), num(c, "GDP"), est_ibb(i, 0, BB), num(c, "SF")]
+                     BB, num(c, "HBP"), num(c, "SO"), num(c, "SB"), num(c, "GDP"), br["IBB"] if br else est_ibb(i, 0, BB), num(c, "SF")]
                 new_rows.append([0, name_idx[c["Player"]], team_i[c["Team"]], Y - 1982, pos.index(pm), i,
                                  round(war * 100), e, d, f] + s)
             else:
-                G, GS = num(c, "G"), gs_all[id(c)]
+                G, GS = num(c, "G"), br["GS"] if br else gs_all[id(c)]
                 role = "SP" if G and GS / G >= 0.5 else "CL" if sv_lead.get(c["Team"], (0, None, None))[1:] == (c["Player"], born(c)) else "RP"
                 feats = pfe(c, Y)
                 res, sz = prior_resid(i, 1, pfe, wp)
                 war = dot(feats, wp) + (0.5 * res * min(1, size / 3 / sz) if sz else 0)
                 BB = num(c, "BB")
                 s = [size, num(c, "ER"), num(c, "H"), num(c, "HR"), BB, num(c, "HBP"), num(c, "SO"), GS,
-                     num(c, "SV"), num(c, "W"), G, est_ibb(i, 1, BB), num(c, "L")]
+                     num(c, "SV"), num(c, "W"), G, br["IBB"] if br else est_ibb(i, 1, BB), num(c, "L")]
                 new_rows.append([1, name_idx[c["Player"]], team_i[c["Team"]], Y - 1982, pos.index(role), i,
                                  round(war * 100), 0, [], f] + s)
 
@@ -352,6 +479,11 @@ def main(Y, bat_csv, pit_csv, standings=None):
         sc = sum(lg[str(y)][j] / raws[y][j] for y in raws if raws[y][j]) / len(raws)
         new_lg[j] = rawY[j] * sc
     new_lg[16] = sum(lg[str(y)][16] for y in range(Y - 3, Y)) / 3      # IBB not in the CSV
+    if BR and bref_prev:
+        # actual starts and intentional walks: the same B-Ref totals for last season, scaled to its lg
+        b0, b1 = BR.lgraw(), load_bref(bref_prev).lgraw()
+        for j in (16, 18, 19):
+            new_lg[j] = b0[j] * lg[str(Y - 1)][j] / b1[j]
     new_lg[20] = 1.0
     # era spread (lg[21] batters, lg[22] pitchers): SD among regulars, centred 5-season mean,
     # vs the fixed 2016~2025 reference; anchored to last season's published value
@@ -404,9 +536,11 @@ def main(Y, bat_csv, pit_csv, standings=None):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    st = None
-    if "--standings" in a:
-        k = a.index("--standings")
-        st = json.loads(Path(a[k + 1]).read_text(encoding="utf-8"))
-        del a[k:k + 2]
-    main(int(a[0]), a[1], a[2], st)
+    opt = {}
+    for flag in ("--standings", "--bref", "--bref-prev"):
+        if flag in a:
+            k = a.index(flag)
+            opt[flag] = a[k + 1]
+            del a[k:k + 2]
+    st = json.loads(Path(opt["--standings"]).read_text(encoding="utf-8")) if "--standings" in opt else None
+    main(int(a[0]), a[1], a[2], st, opt.get("--bref"), opt.get("--bref-prev"))

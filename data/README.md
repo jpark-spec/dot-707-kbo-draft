@@ -110,6 +110,7 @@
 | 파일 | 내용 |
 |---|---|
 | `2026/standings.json` | 2026 최종 순위 `[구단, 승, 패, 무]` |
+| `2026/bref_2026.json`, `bref_2025.json` | Baseball-Reference 구단 페이지에서 뽑은 타격·투수·포지션별 수비 기록(`scripts/bref.py`). 2026 선발 등판·고의4구·수비와, 리그 상수 보정용 2025 |
 | `2026/salaries_raw.json` | salarysport.com 2026 연봉 목록(9월 24일 등록 선수 989명) |
 | `2026/pricing_inputs.json` | 국가대표 명단, 2025 골든글러브, 최근 MVP, 이름 대조 별칭 |
 | `2026/salaries.json` | 선수별 대조 결과와 가격 계산 내역 `[ID, 이름, 구단, 연봉, 예상 WAR 순위 연봉, 순위, 코인, 내역, 영문 표기]` |

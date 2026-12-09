@@ -97,10 +97,10 @@ scripts/               build · dev · export · extract (의존성 없는 Node 
 시즌별 계산 근거(연봉·순위·보정 내역)는 `data/exports/coin_trace_*.csv`에 있습니다.
 
 ### 2026 시즌
-2026 기록은 원래 데이터와 형식이 다른 갱신본에서 왔습니다. 빠진 값은 기존 시즌으로 맞춘 모델로 채웠습니다(`scripts/add_season.py` 머리말).
+2026 기록은 원래 데이터와 형식이 다른 갱신본에서 왔습니다. 선발 등판·고의4구·수비는 Baseball-Reference 2026 KBO 기록으로 채우고, WAR은 기존 시즌으로 맞춘 모델로 추정했습니다(`scripts/add_season.py` 머리말).
 - **WAR:** 타자는 wOBA 기반 타격 득점·포지션·출장·도루·병살로, 투수는 실점·FIP·이닝·세이브·홀드로 추정하고, 직전 시즌 실제 WAR과의 차이(수비·구장 효과)를 절반 더합니다. 2025년 검증 오차는 타자 ±0.47, 투수 ±0.33 WAR입니다.
-- **선발 등판(GS)·고의4구:** 경기당 이닝·세이브·홀드로 선발 비중을 추정한 뒤 구단별 144경기에 맞추고(2025년 검증 오차 0.5경기), 고의4구는 선수의 최근 3시즌 비율을 씁니다.
-- **수비·좌우:** 2026 수비 기록이 없어 기존 선수는 직전 시즌 수비(포지션·숙련도·실책률)를 이어 쓰고, 새 선수는 등록 포지션만 리그 평균 실책률로 둡니다. 좌우 상황별 보정은 중립입니다.
+- **선발 등판(GS)·고의4구:** Baseball-Reference 실제 기록입니다. 462명 중 B-Ref에 없거나 기록이 비어 있는 5명(하주석·손아섭·류승민·데이비슨·이형범)만 추정치(선발 비중 모델, 최근 3시즌 고의4구 비율)를 씁니다. 리그 상수(고의4구 비율, 선발·구원 1회 평균 아웃)도 B-Ref 합계를 2025년 같은 계산과의 비율로 맞췄습니다.
+- **수비:** Baseball-Reference 포지션별 출장·자살·보살·실책으로 만듭니다. 10경기 이상 또는 수비 출장의 20% 이상 나간 자리가 가능 포지션, 가장 많이 나간 자리가 주 포지션(수비 출장이 타석 출장의 절반 미만이면 지명타자)입니다. 숙련도는 주 포지션 100, 그 밖은 60경기를 100으로 보고, 실책률은 리그 평균 쪽으로 150기회만큼 당겨(외야는 합산) 기존 데이터와 같은 척도로 맞췄습니다(2025년으로 검증). B-Ref에 없는 4명은 직전 시즌 수비를 이어 씁니다. 좌우 상황별 보정은 중립입니다.
 - **트레이드:** 갱신본은 시즌 중 이적한 선수를 마지막 구단 한 줄로만 줍니다.
 - **아시아쿼터:** 2026년에 생긴 아시아쿼터 선수(일본·호주·대만 등 15명)는 `foreign = 2`로 표시하고, 외국인 3명 한도와 별도로 1명까지 뽑을 수 있습니다.
 - **머니볼 가격:** 9월 24일 기준 연봉 목록(`data/sources/2026/`)으로 순위를 매기고, 예상 WAR 순위의 연봉과 비교해 높은 쪽을 씁니다. 이 목록에는 FA 계약금이 빠져 있어, 부진(풀타임 0.5WAR 미만)이나 30세 이후 하락이 아니면 전년보다 한 단계까지만 내립니다. 목록에 없는 국내 선수(시즌 중 이탈) 7명은 전년 가격을 하한으로 둡니다. 외국인은 연봉 상위 10명만 실제 연봉 등급이고, 아시아쿼터는 실제 연봉 등급입니다. 국가대표 +1은 2025 K-BASEBALL SERIES와 2026 WBC 명단입니다. 신인왕 허인서(한화)는 2022년 데뷔라 신인왕 하한에서 뺐습니다.
@@ -108,7 +108,9 @@ scripts/               build · dev · export · extract (의존성 없는 Node 
 
 ### 새 시즌 추가
 ```bash
-python3 scripts/add_season.py 2027 BATTING.csv PITCHING.csv --standings data/sources/2027/standings.json   # rows·names·hb·lg·st
+python3 scripts/bref.py data/sources/2027/bref_2027.json team_*.html   # (선택) 저장해 둔 B-Ref 구단 페이지 10개 → GS·IBB·수비
+python3 scripts/add_season.py 2027 BATTING.csv PITCHING.csv --standings data/sources/2027/standings.json \
+    --bref data/sources/2027/bref_2027.json --bref-prev data/sources/2027/bref_2026.json   # rows·names·hb·lg·st
 python3 scripts/price_season.py 2027     # data/sources/2027/salaries_raw.json·pricing_inputs.json → pay.c·nt·fcap
 node scripts/hist.mjs 2027               # hist·hist29에 그 해 구단 추가, 새 기준선 출력 → src/index.html MB_FIT.line
 npm run build && npm run export
@@ -119,7 +121,7 @@ npm run build && npm run export
 
 ## 데이터 출처
 - 시즌 기록: Kaggle KBO Player Dataset(1982–2025, WAR 포함), [DrunkJin/kbo-144-0](https://github.com/DrunkJin/kbo-144-0) 정리본. 2026은 같은 데이터셋 갱신본(KBO 기록 형식, WAR 없음)
-- 수비 기록: KBO 공식 수비 기록(2001–2025)
+- 수비 기록: KBO 공식 수비 기록(2001–2025), 2026은 [Baseball-Reference](https://www.baseball-reference.com/register/league.cgi?id=163dcec5)(선발 등판·고의4구 포함)
 - 2026 순위표: 언론 보도(구단별 투수 승패 합계와 일치 확인), 2026 연봉: [salarysport.com](https://salarysport.com/baseball/kbo/salaries/)(2026.9.24 등록 선수 989명)
 - 좌우·생년월일·계약금: KBO 공식 선수 기록
 - 연봉: 각 구단 연봉 계약 발표 기사, 1982~2004년 신문 기사 참조
